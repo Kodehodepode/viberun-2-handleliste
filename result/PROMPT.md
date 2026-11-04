@@ -1,0 +1,1 @@
+Read the README.md file describing the application, the GUI.md file describing the user interface, the DATA.md suggesting the data structure, and LANG.md guiding translation. Based mainly on README.md but also the supporting files, generate an application according to these.

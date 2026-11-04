@@ -1,0 +1,15 @@
+{
+  "name": "handleliste",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A simple shared shopping-list application",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "test": "node --test"
+  }
+}
