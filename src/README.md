@@ -5,15 +5,18 @@ Handleliste gjør det enkelt å huske hva du trenger, holde orden på faste vare
 ## Stack
 
 - Node.js 22.5 eller nyere
+- Express for HTTP-ruting og middleware
+- `cookie-parser` for sesjonscookies
 - SQLite via Nodes innebygde `node:sqlite`
 - Vanilla HTML, JavaScript og CSS
 - En mock-leverandør for innlogging
 
 ## Kom i gang
 
-Appen trenger ingen eksterne pakker.
+Installer pakkene og start appen fra `src`-mappen:
 
 ```sh
+npm ci
 npm start
 ```
 

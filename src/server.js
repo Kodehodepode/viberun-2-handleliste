@@ -1,12 +1,13 @@
-import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import cookieParser from "cookie-parser";
+import express from "express";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = dirname(fileURLToPath(import.meta.url));
-const publicRoot = resolve(root, "public");
+const publicRoot = join(root, "public");
 const databasePath = process.env.HANDLELISTE_DB_PATH || join(root, "handleliste.sqlite");
 mkdirSync(dirname(databasePath), { recursive: true });
 
@@ -77,53 +78,6 @@ const statements = {
   `),
 };
 
-const contentTypes = {
-  ".css": "text/css; charset=utf-8",
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".svg": "image/svg+xml",
-};
-
-function sendJson(response, status, body, headers = {}) {
-  response.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    ...headers,
-  });
-  response.end(JSON.stringify(body));
-}
-
-function parseCookies(request) {
-  return Object.fromEntries(
-    (request.headers.cookie || "")
-      .split(";")
-      .map((part) => part.trim().split("="))
-      .filter(([key, value]) => key && value !== undefined)
-      .map(([key, ...value]) => [key, decodeURIComponent(value.join("="))]),
-  );
-}
-
-async function readJson(request) {
-  let body = "";
-  for await (const chunk of request) {
-    body += chunk;
-    if (body.length > 1_000_000) {
-      const error = new Error("Forespørselen er for stor.");
-      error.status = 413;
-      throw error;
-    }
-  }
-  if (!body) return {};
-  try {
-    return JSON.parse(body);
-  } catch {
-    const error = new Error("Ugyldig JSON.");
-    error.status = 400;
-    throw error;
-  }
-}
-
 function requireText(value, label, maxLength) {
   if (typeof value !== "string" || !value.trim() || value.trim().length > maxLength) {
     const error = new Error(`${label} må være mellom 1 og ${maxLength} tegn.`);
@@ -134,7 +88,7 @@ function requireText(value, label, maxLength) {
 }
 
 function getUser(request) {
-  const sessionId = parseCookies(request).handleliste_session;
+  const sessionId = request.cookies.handleliste_session;
   const user = sessionId ? statements.userBySession.get(sessionId) : null;
   if (!user) {
     const error = new Error("Du må logge inn for å fortsette.");
@@ -189,31 +143,26 @@ function createSession(userId) {
   return sessionId;
 }
 
-function cookieHeader(sessionId, maxAge) {
-  return `handleliste_session=${sessionId}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
+function cookieOptions(maxAge) {
+  return { httpOnly: true, sameSite: "lax", path: "/", maxAge: maxAge * 1000 };
 }
 
-function serveStatic(pathname, response) {
-  const requestedPath = pathname === "/" ? "/index.html" : decodeURIComponent(pathname);
-  const filePath = resolve(publicRoot, `.${normalize(requestedPath)}`);
-  if (!filePath.startsWith(`${publicRoot}${sep}`) || !existsSync(filePath)) {
-    sendJson(response, 404, { error: "Fant ikke siden." });
-    return;
-  }
-  response.writeHead(200, {
-    "Content-Type": contentTypes[extname(filePath)] || "application/octet-stream",
+const app = express();
+const api = express.Router();
+
+app.disable("x-powered-by");
+app.use(express.json({ limit: 1_000_000 }));
+app.use(cookieParser());
+app.use("/api", (request, response, next) => {
+  response.set({
+    "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-    "Cache-Control": "no-cache",
   });
-  response.end(readFileSync(filePath));
-}
+  next();
+}, api);
 
-async function handleApi(request, response, url) {
-  const path = url.pathname;
-  const method = request.method;
-
-  if (path === "/api/auth/login" && method === "POST") {
-    const body = await readJson(request);
+api.post("/auth/login", (request, response) => {
+    const body = request.body || {};
     const displayName = requireText(body.name, "Navnet", 60);
     const provider = ["google", "apple"].includes(body.provider) ? body.provider : "google";
     let user = db.prepare("SELECT user_id FROM users WHERE display_name = ?").get(displayName);
@@ -224,152 +173,192 @@ async function handleApi(request, response, url) {
     }
     const sessionId = createSession(user.user_id);
     const sessionUser = db.prepare("SELECT user_id, display_name FROM users WHERE user_id = ?").get(user.user_id);
-    sendJson(response, 200, { user: sessionUser }, { "Set-Cookie": cookieHeader(sessionId, 60 * 60 * 24 * 30) });
-    return;
-  }
+    response.cookie("handleliste_session", sessionId, cookieOptions(60 * 60 * 24 * 30));
+    response.json({ user: sessionUser });
+});
 
-  if (path === "/api/auth/logout" && method === "POST") {
-    const sessionId = parseCookies(request).handleliste_session;
+api.post("/auth/logout", (request, response) => {
+    const sessionId = request.cookies.handleliste_session;
     if (sessionId) db.prepare("DELETE FROM sessions WHERE session_id = ?").run(sessionId);
-    sendJson(response, 200, { ok: true }, { "Set-Cookie": cookieHeader("", 0) });
-    return;
-  }
+    response.cookie("handleliste_session", "", cookieOptions(0));
+    response.json({ ok: true });
+});
 
-  const user = getUser(request);
-  if (path === "/api/me" && method === "GET") {
-    sendJson(response, 200, {
-      user,
-      lists: statements.listsForUser.all(user.user_id, user.user_id, user.user_id, user.user_id),
-    });
-    return;
+api.use((request, response, next) => {
+  try {
+    request.user = getUser(request);
+    next();
+  } catch (error) {
+    next(error);
   }
+});
 
-  if (path === "/api/lists" && method === "POST") {
-    const body = await readJson(request);
+api.get("/me", (request, response) => {
+  response.json({
+    user: request.user,
+    lists: statements.listsForUser.all(request.user.user_id, request.user.user_id, request.user.user_id, request.user.user_id),
+  });
+});
+
+api.post("/lists", (request, response) => {
+    const body = request.body || {};
     const title = body.title === undefined ? "Min liste" : requireText(body.title, "Listenavnet", 80);
-    const result = db.prepare("INSERT INTO lists (user_id, title) VALUES (?, ?)").run(user.user_id, title);
-    sendJson(response, 201, getList(Number(result.lastInsertRowid)));
-    return;
-  }
+    const result = db.prepare("INSERT INTO lists (user_id, title) VALUES (?, ?)").run(request.user.user_id, title);
+    response.status(201).json(getList(Number(result.lastInsertRowid)));
+});
 
-  if (path === "/api/lists" && method === "GET") {
-    const listId = Number(url.searchParams.get("id"));
+api.get("/lists", (request, response) => {
+    const listId = Number(Array.isArray(request.query.id) ? request.query.id[0] : request.query.id);
     if (!Number.isSafeInteger(listId) || listId < 1) {
-      sendJson(response, 400, { error: "Velg en gyldig liste." });
+      response.status(400).json({ error: "Velg en gyldig liste." });
       return;
     }
-    requireListAccess(listId, user.user_id);
-    sendJson(response, 200, getList(listId));
-    return;
-  }
+    requireListAccess(listId, request.user.user_id);
+    response.json(getList(listId));
+});
 
-  const shareAcceptMatch = path.match(/^\/api\/share\/([a-f0-9]{48})\/accept$/);
-  if (shareAcceptMatch && method === "POST") {
-    const share = db.prepare("SELECT list_id FROM share_links WHERE token = ?").get(shareAcceptMatch[1]);
+api.post("/share/:token/accept", (request, response, next) => {
+    if (!/^[a-f0-9]{48}$/.test(request.params.token)) return next();
+    const share = db.prepare("SELECT list_id FROM share_links WHERE token = ?").get(request.params.token);
     if (!share) {
-      sendJson(response, 404, { error: "Delingslenken er ugyldig eller utløpt." });
+      response.status(404).json({ error: "Delingslenken er ugyldig eller utløpt." });
       return;
     }
-    db.prepare("INSERT OR IGNORE INTO list_access (list_id, user_id) VALUES (?, ?)").run(share.list_id, user.user_id);
-    sendJson(response, 200, { list: getList(share.list_id) });
-    return;
-  }
+    db.prepare("INSERT OR IGNORE INTO list_access (list_id, user_id) VALUES (?, ?)").run(share.list_id, request.user.user_id);
+    response.json({ list: getList(share.list_id) });
+});
 
-  const listMatch = path.match(/^\/api\/lists\/(\d+)(?:\/(items(?:\/\d+)?|share-link))?$/);
-  if (!listMatch) {
-    sendJson(response, 404, { error: "Fant ikke API-adressen." });
-    return;
-  }
-
-  const listId = Number(listMatch[1]);
-  const resource = listMatch[2];
-  requireListAccess(listId, user.user_id);
-
-  if (!resource && method === "PATCH") {
-    const body = await readJson(request);
+api.patch("/lists/:listId", (request, response) => {
+    const listId = Number(request.params.listId);
+    requireListAccess(listId, request.user.user_id);
+    const body = request.body || {};
     const title = requireText(body.title, "Listenavnet", 80);
     db.prepare("UPDATE lists SET title = ? WHERE list_id = ?").run(title, listId);
-    sendJson(response, 200, getList(listId));
-    return;
-  }
+    response.json(getList(listId));
+});
 
-  if (resource === "share-link" && method === "POST") {
+api.post("/lists/:listId/share-link", (request, response) => {
+    const listId = Number(request.params.listId);
+    requireListAccess(listId, request.user.user_id);
     const token = randomBytes(24).toString("hex");
-    db.prepare("INSERT INTO share_links (token, list_id, created_by) VALUES (?, ?, ?)").run(token, listId, user.user_id);
-    sendJson(response, 201, { url: `${url.origin}/share/${token}` });
-    return;
-  }
+    db.prepare("INSERT INTO share_links (token, list_id, created_by) VALUES (?, ?, ?)").run(token, listId, request.user.user_id);
+    response.status(201).json({ url: `${request.protocol}://${request.get("host")}/share/${token}` });
+});
 
-  if (resource === "items" && method === "POST") {
-    const body = await readJson(request);
+api.post("/lists/:listId/items", (request, response) => {
+    const listId = Number(request.params.listId);
+    requireListAccess(listId, request.user.user_id);
+    const body = request.body || {};
     const itemName = requireText(body.item_name, "Varenavnet", 120);
     const notes = typeof body.notes === "string" ? body.notes.trim().slice(0, 500) : "";
     if (!["recurring", "one-time"].includes(body.type)) {
-      sendJson(response, 400, { error: "Velg en gyldig varetype." });
+      response.status(400).json({ error: "Velg en gyldig varetype." });
       return;
     }
     const result = db.prepare(`
       INSERT INTO items (list_id, item_name, notes, type)
       VALUES (?, ?, ?, ?)
     `).run(listId, itemName, notes, body.type);
-    sendJson(response, 201, db.prepare("SELECT * FROM items WHERE item_id = ?").get(Number(result.lastInsertRowid)));
-    return;
-  }
+    response.status(201).json(db.prepare("SELECT * FROM items WHERE item_id = ?").get(Number(result.lastInsertRowid)));
+});
 
-  const itemMatch = resource?.startsWith("items") && path.match(/^\/api\/lists\/\d+\/items\/(\d+)$/);
-  if (itemMatch) {
-    const itemId = Number(itemMatch[1]);
+api.route("/lists/:listId/items/:itemId")
+  .patch((request, response) => {
+    const { listId, itemId } = request.params;
+    requireListAccess(Number(listId), request.user.user_id);
     const item = db.prepare("SELECT * FROM items WHERE item_id = ? AND list_id = ?").get(itemId, listId);
     if (!item) {
-      sendJson(response, 404, { error: "Fant ikke varen." });
+      response.status(404).json({ error: "Fant ikke varen." });
       return;
     }
-    if (method === "PATCH") {
-      const body = await readJson(request);
-      if (!["buy", "bought"].includes(body.status)) {
-        sendJson(response, 400, { error: "Velg en gyldig status." });
-        return;
-      }
-      const lastBought = body.status === "bought" ? new Date().toISOString() : item.last_bought;
-      db.prepare("UPDATE items SET status = ?, last_bought = ? WHERE item_id = ?")
-        .run(body.status, lastBought, itemId);
-      sendJson(response, 200, db.prepare("SELECT * FROM items WHERE item_id = ?").get(itemId));
+    const body = request.body || {};
+    if (!["buy", "bought"].includes(body.status)) {
+      response.status(400).json({ error: "Velg en gyldig status." });
       return;
     }
-    if (method === "DELETE") {
-      db.prepare("DELETE FROM items WHERE item_id = ?").run(itemId);
-      sendJson(response, 200, { ok: true });
+    const lastBought = body.status === "bought" ? new Date().toISOString() : item.last_bought;
+    db.prepare("UPDATE items SET status = ?, last_bought = ? WHERE item_id = ?")
+      .run(body.status, lastBought, itemId);
+    response.json(db.prepare("SELECT * FROM items WHERE item_id = ?").get(itemId));
+  })
+  .delete((request, response) => {
+    const { listId, itemId } = request.params;
+    requireListAccess(Number(listId), request.user.user_id);
+    const item = db.prepare("SELECT item_id FROM items WHERE item_id = ? AND list_id = ?").get(itemId, listId);
+    if (!item) {
+      response.status(404).json({ error: "Fant ikke varen." });
       return;
     }
-  }
+    db.prepare("DELETE FROM items WHERE item_id = ?").run(itemId);
+    response.json({ ok: true });
+  });
 
-  sendJson(response, 405, { error: "Handlingen støttes ikke." });
-}
-
-const server = createServer(async (request, response) => {
-  const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
-  try {
-    if (url.pathname.startsWith("/api/")) {
-      await handleApi(request, response, url);
+api.use((request, response, next) => {
+  const unsupportedItemPath = request.path.match(/^\/lists\/(\d+)\/items\/(\d+)$/);
+  if (unsupportedItemPath) {
+    const [, listId, itemId] = unsupportedItemPath;
+    requireListAccess(Number(listId), request.user.user_id);
+    const item = db.prepare("SELECT item_id FROM items WHERE item_id = ? AND list_id = ?").get(itemId, listId);
+    if (!item) {
+      response.status(404).json({ error: "Fant ikke varen." });
       return;
     }
-    if (url.pathname.startsWith("/share/")) {
-      serveStatic("/index.html", response);
-      return;
-    }
-    serveStatic(url.pathname, response);
-  } catch (error) {
-    if (error.status) {
-      sendJson(response, error.status, { error: error.message });
-      return;
-    }
-    console.error(error);
-    sendJson(response, 500, { error: "Noe gikk galt. Prøv igjen." });
+    response.status(405).json({ error: "Handlingen støttes ikke." });
+    return;
   }
+  const unsupportedListPath = request.path.match(/^\/lists\/(\d+)(?:\/(?:items|share-link))?$/);
+  if (unsupportedListPath) {
+    requireListAccess(Number(unsupportedListPath[1]), request.user.user_id);
+    response.status(405).json({ error: "Handlingen støttes ikke." });
+    return;
+  }
+  response.status(404).json({ error: "Fant ikke API-adressen." });
+});
+
+app.get("/share/:token", (request, response, next) => {
+  response.set({
+    "Cache-Control": "no-cache",
+    "X-Content-Type-Options": "nosniff",
+  });
+  response.sendFile(join(publicRoot, "index.html"), (error) => {
+    if (error) next(error);
+  });
+});
+app.use(express.static(publicRoot, {
+  setHeaders(response) {
+    response.set({
+      "Cache-Control": "no-cache",
+      "X-Content-Type-Options": "nosniff",
+    });
+  },
+}));
+app.use((request, response) => {
+  response.status(404).json({ error: "Fant ikke siden." });
+});
+
+app.use((error, request, response, next) => {
+  if (response.headersSent) {
+    next(error);
+    return;
+  }
+  if (error.status === 413) {
+    response.status(413).json({ error: "Forespørselen er for stor." });
+    return;
+  }
+  if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+    response.status(400).json({ error: "Ugyldig JSON." });
+    return;
+  }
+  if (error.status) {
+    response.status(error.status).json({ error: error.message });
+    return;
+  }
+  console.error(error);
+  response.status(500).json({ error: "Noe gikk galt. Prøv igjen." });
 });
 
 const port = Number(process.env.PORT) || 3000;
-server.listen(port, "0.0.0.0", () => {
+const server = app.listen(port, "0.0.0.0", () => {
   console.log(`Handleliste er klar på http://localhost:${port}`);
 });
 

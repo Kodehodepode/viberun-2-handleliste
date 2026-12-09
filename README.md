@@ -1,8 +1,8 @@
 # Viberun 2: Handleliste
 
-A shopping list app.
+A.I. usage test nr. 2: A shopping list app.
 
-This is maybe a little less common than ToDo-list apps, but not entirely uncommon.
+This is maybe a little less common than ToDo-list apps, but not entirely uncommon, expecting A.I. to handle it very well.
 
 ## Prompt 1
 
@@ -46,3 +46,11 @@ The code is very strange. This is the first point at which I look at the generat
 It explains that the 'status' of items that are bought, but not today (probably in stock, but not sure) is set during a `cleanListItems` function whenever a list is requested by a user. I find this an acceptable solution. If I coded the app myself I would probably make a VIEW in the database on the shopping items table, where the "undecided" status of a shopping item is decided dynamically based on the timestamp in the "last_bought" field, since the nature of this status is very dynamic. Updating the list on load is also ok, I can understand this way of doing it. Next run: specify a database design including a VIEW.
 
 Browsing the code I see that the `cleanListItems` function also handles deleting the items that are one-time buys and bought yesterday or older. Very nice. Next run: specify a database-design that keeps log of one-time buys but does not display them in the VIEW on shopping list items.
+
+## Prompt 5
+
+> The project in the src/ folder is currently not using common frameworks like Express.js. Refactor the project to use common packages for simplification of the code. Only edit files in the src/folder and its children.
+
+### Observations
+
+ChatGPT seem to handle this task without hiccups.
